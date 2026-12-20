@@ -102,20 +102,45 @@ def get(url, tentativas=6, vazio=VAZIO):
     raise RuntimeError(f"falhou após {tentativas} tentativas: {url}")
 
 
+PRAZO_SEGUNDOS = 40 * 60  # depois disso para de coletar e salva o que tem (o job tem 55 min)
+
+
+def aviso(msg: str) -> None:
+    """Aparece como anotação amarela no resumo do GitHub Actions."""
+    print(f"::warning::{msg}", flush=True)
+
+
 def coletar():
     hoje = datetime.now(BRT)
+    inicio = time.monotonic()
     data_final = (hoje + timedelta(days=365)).strftime("%Y%m%d")
-    vistos, editais = set(), []
+    vistos, editais, falhas, incompletas = set(), [], [], set()
     for mod, mod_nome in MODALIDADES.items():
-        pagina, total = 1, 1
-        while pagina <= total:
+        pagina, total = 1, None  # total desconhecido até a 1ª página responder
+        while total is None or pagina <= total:
+            if time.monotonic() - inicio > PRAZO_SEGUNDOS:
+                falhas.append(f"{mod_nome}: prazo de coleta esgotado na página {pagina}")
+                incompletas.add(mod_nome)
+                break
             url = (f"{API}?dataFinal={data_final}&codigoModalidadeContratacao={mod}"
                    f"&uf={UF}&pagina={pagina}&tamanhoPagina=50")
-            d = get(url)
+            try:
+                d = get(url)
+            except RuntimeError as e:
+                falhas.append(f"{mod_nome}: página {pagina} pulada ({e})")
+                incompletas.add(mod_nome)
+                if total is None:  # sem a 1ª página não se sabe quantas existem
+                    break
+                pagina += 1
+                continue
             if d is VAZIO:
-                if pagina > 1:  # vazio no meio da paginação = falha da API, não fim dos dados
-                    raise RuntimeError(f"página vazia inesperada: {url}")
-                break
+                if total is None:  # 1ª página vazia = modalidade sem editais
+                    break
+                # vazio no meio da paginação = falha da API, não fim dos dados
+                falhas.append(f"{mod_nome}: página {pagina} veio vazia")
+                incompletas.add(mod_nome)
+                pagina += 1
+                continue
             total = d.get("totalPaginas") or 0
             for x in d.get("data") or []:
                 ctrl = x.get("numeroControlePNCP")
@@ -147,9 +172,20 @@ def coletar():
             print(f"{mod_nome}: página {pagina}/{total} — {len(editais)} editais", flush=True)
             pagina += 1
             time.sleep(PAUSA)
-    editais.sort(key=lambda e: e["encerramento"] or "9999")
     return {"atualizado": hoje.isoformat(timespec="minutes"), "uf": UF,
-            "prioritarias": list(PRIORITARIAS.values()), "editais": editais}
+            "prioritarias": list(PRIORITARIAS.values()), "editais": editais,
+            "falhas": falhas, "incompletas": sorted(incompletas)}
+
+
+def completar_com_anterior(editais, anteriores, incompletas, agora):
+    """Modalidade que não foi coletada inteira: mantém os editais do arquivo anterior
+    que ainda estão abertos, para o painel não perder editais por falha da API."""
+    ids = {e["id"] for e in editais}
+    limite = agora.strftime("%Y-%m-%dT%H:%M:%S")
+    mantidos = [e for e in anteriores
+                if e.get("modalidade") in incompletas and e.get("id") not in ids
+                and (e.get("encerramento") or "9999") >= limite]
+    return editais + mantidos, len(mantidos)
 
 
 def salvar_json(caminho, dados):
@@ -168,9 +204,19 @@ if __name__ == "__main__":
     saida = coletar()
     try:
         with open(SAIDA, encoding="utf-8") as f:
-            anterior = len(json.load(f)["editais"])
+            anteriores = json.load(f)["editais"]
     except (OSError, ValueError, KeyError):
-        anterior = 0
+        anteriores = []
+    anterior = len(anteriores)
+    for msg in saida["falhas"]:
+        aviso(msg)
+    if saida["incompletas"]:
+        agora = datetime.now(BRT).replace(tzinfo=None)
+        saida["editais"], mantidos = completar_com_anterior(
+            saida["editais"], anteriores, set(saida["incompletas"]), agora)
+        aviso(f"coleta incompleta em {', '.join(saida['incompletas'])}: "
+              f"{mantidos} editais ainda abertos mantidos do arquivo anterior")
+    saida["editais"].sort(key=lambda e: e["encerramento"] or "9999")
     if len(saida["editais"]) < anterior * QUEDA_MAXIMA:
         raise SystemExit(f"coleta suspeita: {len(saida['editais'])} editais contra {anterior} antes; mantendo o arquivo anterior")
     salvar_json(SAIDA, saida)
